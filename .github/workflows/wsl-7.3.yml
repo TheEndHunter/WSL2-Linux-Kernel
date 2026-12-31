@@ -4,17 +4,33 @@ on:
   pull_request:
     branches:
       - linux-msft-wsl-7.3.y
+    paths-ignore:
+      - '**/*.md'
+      - 'Documentation/**/*.rst'
 
   push:
     branches:
       - linux-msft-wsl-7.3.y
+    paths-ignore:
+      - '**/*.md'
+      - 'Documentation/**/*.rst'
 
+  schedule:
+    - cron: '17 3 * * 0'
   workflow_dispatch:
     inputs:
+      clean_build:
+        description: Rebuild without restoring cached build outputs or packages
+        type: boolean
+        default: false
+      refresh_dependencies:
+        description: Refresh package downloads and base layers while retaining source pins
+        type: boolean
+        default: false
       architecture:
         description: Architecture to build
         required: true
-        default: both
+        default: x86_64
         type: choice
         options:
           - both
@@ -25,7 +41,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wsl-kernel-${{ github.workflow }}-${{ github.ref }}-${{ inputs.architecture || 'both' }}
+  group: ${{ github.event_name }}-wsl-kernel-${{ github.workflow }}-${{ github.ref }}-${{ inputs.architecture || 'x86_64' }}
   cancel-in-progress: true
 
 defaults:
@@ -44,7 +60,7 @@ jobs:
       - name: Generate architecture matrix
         id: matrix
         env:
-          TARGET: ${{ inputs.architecture || 'both' }}
+          TARGET: ${{ inputs.architecture || 'x86_64' }}
         run: |
           set -euo pipefail
 
@@ -113,13 +129,26 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/build-logs"
 
+      - name: Select weekly package cache
+        id: packages
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache downloaded Ubuntu packages
+        if: github.event_name != 'schedule' && !inputs.clean_build && !inputs.refresh_dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives/*.deb
+          key: apt-v1-${{ matrix.runner }}-${{ matrix.arch }}-${{ steps.packages.outputs.week }}-${{ hashFiles('.github/workflows/wsl-7.3.yml') }}
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
 
           sudo apt-get update -qq
 
-          sudo apt-get install -y --no-install-recommends \
+          mkdir -p "$RUNNER_TEMP/apt-archives"
+          sudo apt-get -o Dir::Cache::archives="$RUNNER_TEMP/apt-archives" install -y --no-install-recommends \
+            ccache \
             build-essential \
             bc \
             bison \
@@ -153,6 +182,31 @@ jobs:
           ld --version
           pahole --version
           qemu-img --version
+
+      - name: Configure compiler cache for native kernel and perf builds
+        id: compiler
+        run: |
+          test -x /usr/lib/ccache/gcc
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=1500M" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "toolchain=$(gcc -dumpmachine)-$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compatible compiler objects
+        id: objects
+        if: github.event_name != 'schedule' && !inputs.clean_build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: kernel-v1-${{ matrix.arch }}-${{ steps.compiler.outputs.toolchain }}-${{ github.sha }}
+          restore-keys: |
+            kernel-v1-${{ matrix.arch }}-${{ steps.compiler.outputs.toolchain }}-
+
+      - name: Reset compiler statistics
+        run: |
+          test "$(command -v gcc)" = /usr/lib/ccache/gcc
+          ccache --zero-stats
 
       - name: Resolve kernel configuration
         id: kernel
@@ -275,6 +329,13 @@ jobs:
             prefix=/ \
             2>&1 | tee "$RUNNER_TEMP/build-logs/perf-build.log"
 
+      - name: Save compiler objects
+        if: steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: kernel-v1-${{ matrix.arch }}-${{ steps.compiler.outputs.toolchain }}-${{ github.sha }}
+
       - name: Generate modules VHDX
         run: |
           set -euo pipefail
@@ -353,6 +414,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           path: artifacts/
+
+      - name: Report compiler cache hits and misses
+        if: always() && steps.compiler.outcome == 'success'
+        run: |
+          ccache --show-stats | tee "$RUNNER_TEMP/build-logs/ccache.txt"
+          {
+            echo '### Compiler cache'
+            echo '```'
+            cat "$RUNNER_TEMP/build-logs/ccache.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build logs
         if: ${{ always() }}
