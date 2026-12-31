@@ -28,14 +28,19 @@ Instructions for building an x86_64 WSL2 kernel with an Ubuntu distribution usin
 as follows:
 
 1. Install the build dependencies:  
-   `sudo apt install build-essential flex bison dwarves libssl-dev libelf-dev cpio qemu-utils rsync`
+   `sudo apt install build-essential flex bison dwarves libssl-dev libelf-dev bc cpio kmod qemu-utils rsync`
 
-2. Modify WSL2 kernel configs (optional):  
-   `make menuconfig KCONFIG_CONFIG=Microsoft/config-wsl`
+2. In a fresh checkout, copy the WSL2 configuration so all build and install
+   steps use the same `.config`. For a native ARM64 build, substitute
+   `Microsoft/config-wsl-arm64` for `Microsoft/config-wsl`.
+
+   `cp Microsoft/config-wsl .config && make olddefconfig`
+
+   Optionally run `make menuconfig` to customise the configuration.
 
 3. Build the kernel using the WSL2 kernel configuration and put the modules in a `modules`
    folder under the current working directory:  
-   `make KCONFIG_CONFIG=Microsoft/config-wsl && make INSTALL_MOD_PATH="$PWD/modules" modules_install`
+   `make && make INSTALL_MOD_PATH="$PWD/modules" modules_install`
    
    You may wish to include `-j$(nproc)` on the first `make` command to build in parallel.
 
@@ -81,6 +86,33 @@ out under `<kernelrelease>/{modules,linux-headers,perf}`, so first assemble a st
 
 Please see the documentation on the [.wslconfig configuration
 file][install-inst] for information on using a custom built kernel.
+
+## Android containers with Waydroid
+
+Both WSL configurations build in Binder IPC, binderfs, `memfd_create` and
+the DMA-BUF system heap. Waydroid can mount binderfs and allocate devices
+itself. Use a current [Waydroid](https://docs.waydro.id/usage/install-on-desktops)
+image with memfd support. No external Binder or ashmem module is needed.
+
+Copy the kernel (`arch/x86/boot/bzImage` or `arch/arm64/boot/Image`) and
+`modules.vhdx` from the same build to Windows. Set `kernel` and `kernelModules`
+under `[wsl2]` in [`%UserProfile%\.wslconfig`][install-inst]. The modules
+include the network bridge and iptables support used by Waydroid.
+Save work in all WSL distributions before running `wsl --shutdown` in
+PowerShell. Reopen the Linux distribution and check the running kernel.
+
+```sh
+uname -r
+zgrep -E '^CONFIG_(ANDROID_BINDER.*|MEMFD_CREATE|DMABUF_HEAPS_SYSTEM)=' /proc/config.gz
+grep -w binder /proc/filesystems
+test -c /dev/dma_heap/system && echo "DMA-BUF system heap available"
+sudo modprobe bridge
+```
+
+Expect `binder` in the filesystem list and `binder,hwbinder,vndbinder` in
+`CONFIG_ANDROID_BINDER_DEVICES`. The devices appear on a binderfs mount.
+Install Waydroid in the user distribution with systemd enabled and start
+its graphical session as your normal user under WSLg.
 
 [wsl2-kernel]:  https://github.com/microsoft/WSL2-Linux-Kernel
 [about-wsl2]:   https://docs.microsoft.com/en-us/windows/wsl/about#what-is-wsl-2
