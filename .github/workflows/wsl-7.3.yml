@@ -1,0 +1,64 @@
+name: Verify WSL kernel
+on:
+  pull_request:
+    branches: [linux-msft-wsl-7.3.y]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex libelf-dev libssl-dev dwarves cpio kmod qemu-utils rsync gcc-aarch64-linux-gnu
+      - name: Resolve WSL configuration and build affected drivers
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [ "$ARCH" = arm64 ]; then
+            export CROSS_COMPILE=aarch64-linux-gnu-
+            cp Microsoft/config-wsl-arm64 .config
+            extra="arch/arm64/hyperv/ arch/arm64/kernel/paravirt.o arch/arm64/kernel/setup.o"
+          else
+            cp Microsoft/config-wsl .config
+            extra=arch/x86/kernel/cpu/mshyperv.o
+          fi
+          make olddefconfig
+          test "$(make -s kernelversion)" = 7.3.11
+          for option in HYPERV HYPERV_VMBUS HYPERV_STORAGE HYPERV_NET DXGKRNL ANDROID_BINDER_IPC ANDROID_BINDERFS PSI DMABUF_HEAPS_SYSTEM VIRTIO_FS; do
+            grep -x "CONFIG_$option=y" .config || { echo "Missing $option"; exit 1; }
+          done
+          grep -Fx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' .config
+          make -ksj"$(nproc)" drivers/hv/ drivers/android/ drivers/net/hyperv/ drivers/pci/controller/pci-hyperv.o drivers/clocksource/hyperv_timer.o kernel/dma/swiotlb.o fs/fuse/ $extra
+          test -s drivers/hv/dxgkrnl/dxgmodule.o
+      - name: Build x64 kernel and matching modules
+        if: matrix.arch == 'x86_64'
+        run: |
+          make -sj"$(nproc)" bzImage modules
+          make -s modules_install INSTALL_MOD_PATH="$PWD/modules" INSTALL_MOD_STRIP=1
+          make -s headers_install INSTALL_HDR_PATH="$PWD/headers"
+          make -sj"$(nproc)" -C tools/perf NO_JEVENTS=1 NO_JVMTI=1 NO_LIBTRACEEVENT=1 install DESTDIR="$PWD/perf" prefix=/
+          ./Microsoft/scripts/gen_artifacts_vhdx.sh "$PWD/modules" "$PWD/headers" "$PWD/perf" "$(make -s kernelrelease)" modules.vhdx
+          cp arch/x86/boot/bzImage .
+          cp .config config-wsl-built
+          sha256sum bzImage modules.vhdx config-wsl-built > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.arch == 'x86_64'
+        with:
+          name: wsl-7.3.11-android-x64
+          retention-days: 7
+          path: |
+            bzImage
+            modules.vhdx
+            config-wsl-built
+            SHA256SUMS
