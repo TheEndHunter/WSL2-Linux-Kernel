@@ -1,64 +1,387 @@
 name: Verify WSL kernel
+
 on:
   pull_request:
-    branches: [linux-msft-wsl-7.3.y]
+    branches:
+      - linux-msft-wsl-7.3.y
+
+  push:
+    branches:
+      - linux-msft-wsl-7.3.y
+
   workflow_dispatch:
+    inputs:
+      architecture:
+        description: Architecture to build
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - x86_64
+          - arm64
+
 permissions:
   contents: read
+
+concurrency:
+  group: wsl-kernel-${{ github.workflow }}-${{ github.ref }}-${{ inputs.architecture || 'both' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-24.04
+
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+    steps:
+      - name: Generate architecture matrix
+        id: matrix
+        env:
+          TARGET: ${{ inputs.architecture || 'both' }}
+        run: |
+          set -euo pipefail
+
+          matrix='[
+            {
+              "arch": "x86_64",
+              "karch": "x86",
+              "runner": "ubuntu-24.04",
+              "config": "Microsoft/config-wsl",
+              "target": "bzImage",
+              "image": "arch/x86/boot/bzImage",
+              "artifact": "x64"
+            },
+            {
+              "arch": "arm64",
+              "karch": "arm64",
+              "runner": "ubuntu-24.04-arm",
+              "config": "Microsoft/config-wsl-arm64",
+              "target": "Image",
+              "image": "arch/arm64/boot/Image",
+              "artifact": "arm64"
+            }
+          ]'
+
+          matrix=$(jq -c \
+            --arg target "$TARGET" \
+            '{include: map(select(
+              $target == "both" or .arch == $target
+            ))}' <<< "$matrix")
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    name: Build WSL kernel (${{ matrix.arch }})
+    needs: prepare
+
     strategy:
       fail-fast: false
-      matrix:
-        arch: [x86_64, arm64]
-    runs-on: ubuntu-24.04
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+
+    env:
+      ARCH: ${{ matrix.karch }}
+      LC_ALL: C
+
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Checkout kernel source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 1
+
+      - name: Display build environment
+        run: |
+          set -euo pipefail
+
+          uname -a
+          lscpu
+          free -h
+          df -h
+
+          echo "Architecture: $ARCH"
+          echo "Build threads: $(nproc)"
+
+          mkdir -p "$RUNNER_TEMP/build-logs"
+
       - name: Install build dependencies
         run: |
+          set -euo pipefail
+
           sudo apt-get update -qq
-          sudo apt-get install -y bc bison flex libelf-dev libssl-dev dwarves cpio kmod qemu-utils rsync gcc-aarch64-linux-gnu
-      - name: Resolve WSL configuration and build affected drivers
+
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            bc \
+            bison \
+            flex \
+            libelf-dev \
+            libssl-dev \
+            dwarves \
+            cpio \
+            kmod \
+            qemu-utils \
+            rsync \
+            e2fsprogs \
+            util-linux \
+            pkg-config \
+            libcap-dev \
+            libdw-dev \
+            libunwind-dev \
+            libnuma-dev \
+            libslang2-dev \
+            libzstd-dev \
+            liblzma-dev \
+            zlib1g-dev \
+            libperl-dev \
+            python3-dev \
+            python3-setuptools \
+            binutils-dev \
+            libiberty-dev \
+            file
+
+          gcc --version
+          ld --version
+          pahole --version
+          qemu-img --version
+
+      - name: Resolve kernel configuration
+        id: kernel
         env:
-          ARCH: ${{ matrix.arch }}
+          CONFIG_FILE: ${{ matrix.config }}
         run: |
-          if [ "$ARCH" = arm64 ]; then
-            export CROSS_COMPILE=aarch64-linux-gnu-
-            cp Microsoft/config-wsl-arm64 .config
-            extra="arch/arm64/hyperv/ arch/arm64/kernel/paravirt.o arch/arm64/kernel/setup.o"
-          else
-            cp Microsoft/config-wsl .config
-            extra=arch/x86/kernel/cpu/mshyperv.o
-          fi
-          make olddefconfig
-          test "$(make -s kernelversion)" = 7.3.11
-          for option in HYPERV HYPERV_VMBUS HYPERV_STORAGE HYPERV_NET DXGKRNL ANDROID_BINDER_IPC ANDROID_BINDERFS PSI DMABUF_HEAPS_SYSTEM VIRTIO_FS; do
-            grep -x "CONFIG_$option=y" .config || { echo "Missing $option"; exit 1; }
+          set -euo pipefail
+
+          test -s "$CONFIG_FILE"
+          cp "$CONFIG_FILE" .config
+
+          make olddefconfig 2>&1 | \
+            tee "$RUNNER_TEMP/build-logs/config.log"
+
+          VERSION=$(make -s kernelversion)
+          RELEASE=$(make -s kernelrelease)
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+
+          echo "Kernel version: $VERSION"
+          echo "Kernel release: $RELEASE"
+
+          cp .config "$RUNNER_TEMP/build-logs/resolved.config"
+
+      - name: Validate WSL and Android configuration
+        run: |
+          set -euo pipefail
+
+          required_options=(
+            MODULES
+            HYPERV
+            HYPERV_VMBUS
+            HYPERV_STORAGE
+            HYPERV_NET
+            DXGKRNL
+            ANDROID_BINDER_IPC
+            ANDROID_BINDERFS
+            PSI
+            DMABUF_HEAPS
+            DMABUF_HEAPS_SYSTEM
+            VIRTIO_FS
+          )
+
+          failed=0
+
+          for option in "${required_options[@]}"; do
+            if grep -qx "CONFIG_${option}=y" .config; then
+              echo "PASS: CONFIG_${option}=y"
+            else
+              echo "::error::Missing CONFIG_${option}=y"
+              failed=1
+            fi
           done
-          grep -Fx 'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' .config
-          make -ksj"$(nproc)" drivers/hv/ drivers/android/ drivers/net/hyperv/ drivers/pci/controller/pci-hyperv.o drivers/clocksource/hyperv_timer.o kernel/dma/swiotlb.o fs/fuse/ $extra
-          test -s drivers/hv/dxgkrnl/dxgmodule.o
-      - name: Build x64 kernel and matching modules
-        if: matrix.arch == 'x86_64'
+
+          if ! grep -Fxq \
+            'CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"' \
+            .config; then
+            echo "::error::Incorrect Android Binder devices"
+            failed=1
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Build kernel and modules
+        env:
+          KERNEL_TARGET: ${{ matrix.target }}
         run: |
-          make -sj"$(nproc)" bzImage modules
-          make -s modules_install INSTALL_MOD_PATH="$PWD/modules" INSTALL_MOD_STRIP=1
-          make -s headers_install INSTALL_HDR_PATH="$PWD/headers"
-          make -sj"$(nproc)" -C tools/perf NO_JEVENTS=1 NO_JVMTI=1 NO_LIBTRACEEVENT=1 install DESTDIR="$PWD/perf" prefix=/
-          ./Microsoft/scripts/gen_artifacts_vhdx.sh "$PWD/modules" "$PWD/headers" "$PWD/perf" "$(make -s kernelrelease)" modules.vhdx
-          cp arch/x86/boot/bzImage .
-          cp .config config-wsl-built
-          sha256sum bzImage modules.vhdx config-wsl-built > SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: matrix.arch == 'x86_64'
+          set -euo pipefail
+
+          make -j"$(nproc)" \
+            "$KERNEL_TARGET" modules \
+            2>&1 | tee "$RUNNER_TEMP/build-logs/kernel-build.log"
+
+          test -s drivers/hv/dxgkrnl/dxgmodule.o
+
+          df -h
+
+      - name: Install kernel modules
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$PWD/staging/modules"
+
+          make modules_install \
+            INSTALL_MOD_PATH="$PWD/staging/modules" \
+            INSTALL_MOD_STRIP=1 \
+            2>&1 | tee "$RUNNER_TEMP/build-logs/modules-install.log"
+
+          RELEASE=$(make -s kernelrelease)
+
+          test -d "$PWD/staging/modules/lib/modules/$RELEASE"
+
+      - name: Install kernel headers
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$PWD/staging/headers"
+
+          make headers_install \
+            INSTALL_HDR_PATH="$PWD/staging/headers" \
+            2>&1 | tee "$RUNNER_TEMP/build-logs/headers-install.log"
+
+          test -d "$PWD/staging/headers/include"
+
+      - name: Build and install perf
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$PWD/staging/perf"
+
+          make -j"$(nproc)" -C tools/perf \
+            NO_JEVENTS=1 \
+            NO_JVMTI=1 \
+            NO_LIBTRACEEVENT=1 \
+            install \
+            DESTDIR="$PWD/staging/perf" \
+            prefix=/ \
+            2>&1 | tee "$RUNNER_TEMP/build-logs/perf-build.log"
+
+      - name: Generate modules VHDX
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$PWD/artifacts"
+
+          RELEASE=$(make -s kernelrelease)
+
+          sudo ./Microsoft/scripts/gen_artifacts_vhdx.sh \
+            "$PWD/staging/modules" \
+            "$PWD/staging/headers" \
+            "$PWD/staging/perf" \
+            "$RELEASE" \
+            "$PWD/artifacts/modules.vhdx" \
+            2>&1 | tee "$RUNNER_TEMP/build-logs/vhdx-build.log"
+
+          sudo chown -R "$(id -u):$(id -g)" "$PWD/artifacts"
+
+          test -s "$PWD/artifacts/modules.vhdx"
+
+          qemu-img info "$PWD/artifacts/modules.vhdx"
+
+          qemu-img info --output=json \
+            "$PWD/artifacts/modules.vhdx" | \
+            jq -e '.format == "vhdx"'
+
+      - name: Package kernel artifacts
+        env:
+          KERNEL_IMAGE: ${{ matrix.image }}
+          KERNEL_TARGET: ${{ matrix.target }}
+          BUILD_ARCH: ${{ matrix.arch }}
+          KERNEL_VERSION: ${{ steps.kernel.outputs.version }}
+          KERNEL_RELEASE: ${{ steps.kernel.outputs.release }}
+        run: |
+          set -euo pipefail
+
+          test -s "$KERNEL_IMAGE"
+          test -s System.map
+
+          cp "$KERNEL_IMAGE" "artifacts/$KERNEL_TARGET"
+          cp .config artifacts/config-wsl-built
+          cp System.map artifacts/System.map
+
+          cat > artifacts/build-info.txt <<EOF
+          Kernel version: $KERNEL_VERSION
+          Kernel release: $KERNEL_RELEASE
+          Architecture: $BUILD_ARCH
+          Kernel image: $KERNEL_TARGET
+          Git commit: $GITHUB_SHA
+          Git reference: $GITHUB_REF
+          Build date: $(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          Compiler: $(gcc -dumpfullversion -dumpversion)
+          EOF
+
+          file "artifacts/$KERNEL_TARGET"
+
+          cd artifacts
+
+          sha256sum \
+            "$KERNEL_TARGET" \
+            modules.vhdx \
+            config-wsl-built \
+            System.map \
+            build-info.txt \
+            > SHA256SUMS
+
+          sha256sum --check SHA256SUMS
+
+          ls -lh
+
+      - name: Upload WSL kernel artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: wsl-7.3.11-android-x64
+          name: wsl-${{ steps.kernel.outputs.version }}-android-${{ matrix.artifact }}
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+          path: artifacts/
+
+      - name: Upload build logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-logs-${{ matrix.artifact }}
           retention-days: 7
-          path: |
-            bzImage
-            modules.vhdx
-            config-wsl-built
-            SHA256SUMS
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/build-logs/
+
+      - name: Write build summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## WSL kernel build"
+            echo ""
+            echo "| Property | Value |"
+            echo "|---|---|"
+            echo "| Architecture | ${{ matrix.arch }} |"
+            echo "| Runner | ${{ matrix.runner }} |"
+            echo "| Kernel version | ${{ steps.kernel.outputs.version }} |"
+            echo "| Kernel release | ${{ steps.kernel.outputs.release }} |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo "| Status | ${{ job.status }} |"
+            echo ""
+
+            if [ -d artifacts ]; then
+              echo '```'
+              ls -lh artifacts
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
