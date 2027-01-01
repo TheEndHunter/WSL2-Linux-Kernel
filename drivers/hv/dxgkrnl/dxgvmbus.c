@@ -2334,10 +2334,15 @@ int dxgvmb_send_is_feature_enabled(struct dxgadapter *adapter,
 				   result, res_size);
 	if (ret == 0) {
 		ret = ntstatus2int(result->status);
+		dev_dbg(DXGDEV, "feature query %u (%s): host status %#x, errno %d\n",
+			(unsigned int)args->feature_id, adapter ? "adapter" : "global",
+			(unsigned int)result->status.v, ret);
 		if (ret == 0)
 			args->result = result->result;
 		goto cleanup;
 	}
+	dev_dbg(DXGDEV, "feature query %u (%s): VMBus error %d\n",
+		(unsigned int)args->feature_id, adapter ? "adapter" : "global", ret);
 
 cleanup:
 	free_message((struct dxgvmbusmsg *)&msg);
@@ -4272,13 +4277,20 @@ int dxgvmb_send_query_adapter_info(struct dxgprocess *process,
 
 	ret = dxgvmb_send_sync_msg(msg.channel, msg.hdr, msg.size,
 				   private_data, private_data_size);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_dbg(DXGDEV, "adapter query %u size %u: VMBus error %d\n",
+			(unsigned int)args->type, args->private_data_size, ret);
 		goto cleanup;
+	}
 
 	if (dxgglobal->vmbus_ver >= DXGK_VMBUS_INTERFACE_VERSION) {
 		ret = ntstatus2int(*(struct ntstatus *)private_data);
-		if (ret < 0)
+		if (ret < 0) {
+			dev_dbg(DXGDEV, "adapter query %u size %u: host status %#x, errno %d\n",
+				(unsigned int)args->type, args->private_data_size,
+				(unsigned int)((struct ntstatus *)private_data)->v, ret);
 			goto cleanup;
+		}
 		private_data = (char *)private_data + sizeof(struct ntstatus);
 	}
 
