@@ -1070,8 +1070,14 @@ static long virtio_fs_direct_access(struct dax_device *dax_dev, pgoff_t pgoff,
 				    void **kaddr, unsigned long *pfn)
 {
 	struct virtio_fs *fs = dax_get_private(dax_dev);
-	phys_addr_t offset = PFN_PHYS(pgoff);
-	size_t max_nr_pages = fs->window_len / PAGE_SIZE - pgoff;
+	phys_addr_t offset;
+	size_t max_nr_pages = fs->window_len / PAGE_SIZE;
+
+	/* Validate the page index before subtraction or shifting it. */
+	if (nr_pages <= 0 || pgoff >= max_nr_pages)
+		return -ERANGE;
+	max_nr_pages -= pgoff;
+	offset = PFN_PHYS(pgoff);
 
 	if (kaddr)
 		*kaddr = fs->window_kaddr + offset;
@@ -1090,6 +1096,8 @@ static int virtio_fs_zero_page_range(struct dax_device *dax_dev,
 			       NULL);
 	if (rc < 0)
 		return dax_mem2blk_err(rc);
+	if (rc < nr_pages)
+		return -EIO;
 
 	memset(kaddr, 0, nr_pages << PAGE_SHIFT);
 	dax_flush(dax_dev, kaddr, nr_pages << PAGE_SHIFT);
