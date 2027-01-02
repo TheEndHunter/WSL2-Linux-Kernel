@@ -193,6 +193,9 @@ static void virtio_fs_ktype_release(struct kobject *kobj)
 {
 	struct virtio_fs *vfs = container_of(kobj, struct virtio_fs, kobj);
 
+	/* A mounted FUSE connection can outlive the virtio device. Keep
+	 * the killed DAX object until the last filesystem reference. */
+	put_dax(vfs->dax_dev);
 	kfree(vfs->tag);
 	kfree(vfs->mq_map);
 	kfree(vfs->vqs);
@@ -1070,8 +1073,14 @@ static long virtio_fs_direct_access(struct dax_device *dax_dev, pgoff_t pgoff,
 				    void **kaddr, unsigned long *pfn)
 {
 	struct virtio_fs *fs = dax_get_private(dax_dev);
-	phys_addr_t offset = PFN_PHYS(pgoff);
-	size_t max_nr_pages = fs->window_len / PAGE_SIZE - pgoff;
+	phys_addr_t offset;
+	size_t max_nr_pages = fs->window_len / PAGE_SIZE;
+
+	/* Validate the page index before subtraction or shifting it. */
+	if (nr_pages <= 0 || pgoff >= max_nr_pages)
+		return -ERANGE;
+	max_nr_pages -= pgoff;
+	offset = PFN_PHYS(pgoff);
 
 	if (kaddr)
 		*kaddr = fs->window_kaddr + offset;
@@ -1090,6 +1099,8 @@ static int virtio_fs_zero_page_range(struct dax_device *dax_dev,
 			       NULL);
 	if (rc < 0)
 		return dax_mem2blk_err(rc);
+	if (rc < nr_pages)
+		return -EIO;
 
 	memset(kaddr, 0, nr_pages << PAGE_SHIFT);
 	dax_flush(dax_dev, kaddr, nr_pages << PAGE_SHIFT);
@@ -1109,7 +1120,7 @@ static void virtio_fs_cleanup_dax(void *data)
 	put_dax(dax_dev);
 }
 
-DEFINE_FREE(cleanup_dax, struct dax_dev *, if (!IS_ERR_OR_NULL(_T)) virtio_fs_cleanup_dax(_T))
+DEFINE_FREE(cleanup_dax, struct dax_device *, if (!IS_ERR_OR_NULL(_T)) virtio_fs_cleanup_dax(_T))
 
 static int virtio_fs_setup_dax(struct virtio_device *vdev, struct virtio_fs *fs)
 {
@@ -1172,9 +1183,10 @@ static int virtio_fs_setup_dax(struct virtio_device *vdev, struct virtio_fs *fs)
 	dev_dbg(&vdev->dev, "%s: window kaddr 0x%px phys_addr 0x%llx len 0x%llx\n",
 		__func__, fs->window_kaddr, cache_reg.addr, cache_reg.len);
 
+	/* The virtio_fs object owns this reference, not the device devres.
+	 * Removal kills DAX before devres unmaps the shared-memory window. */
 	fs->dax_dev = no_free_ptr(dax_dev);
-	return devm_add_action_or_reset(&vdev->dev, virtio_fs_cleanup_dax,
-					fs->dax_dev);
+	return 0;
 }
 
 static int virtio_fs_probe(struct virtio_device *vdev)
@@ -1214,6 +1226,7 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 	return 0;
 
 out_vqs:
+	kill_dax(fs->dax_dev);
 	virtio_reset_device(vdev);
 	virtio_fs_cleanup_vqs(vdev);
 
@@ -1243,6 +1256,9 @@ static void virtio_fs_remove(struct virtio_device *vdev)
 	mutex_lock(&virtio_fs_mutex);
 	/* This device is going away. No one should get new reference */
 	list_del_init(&fs->list);
+	/* Stop new direct accesses and wait for current DAX readers while
+	 * queues and the backing window are still available. */
+	kill_dax(fs->dax_dev);
 	virtio_fs_delete_queues_sysfs(fs);
 	sysfs_remove_link(&fs->kobj, "device");
 	kobject_put(fs->mqs_kobj);
