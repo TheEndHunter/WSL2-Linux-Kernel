@@ -645,7 +645,10 @@ dxgkio_query_adapter_info(struct dxgprocess *process, void *__user inargs)
 	}
 
 	if (args.private_data_size > DXG_MAX_VM_BUS_PACKET_SIZE ||
-	    args.private_data_size == 0) {
+	    args.private_data_size == 0 ||
+	    ((args.type == _KMTQAITYPE_ADAPTERTYPE ||
+	      args.type == _KMTQAITYPE_ADAPTERTYPE_RENDER) &&
+	     args.private_data_size < sizeof(struct d3dkmt_adaptertype))) {
 		DXG_ERR("invalid private data size");
 		ret = -EINVAL;
 		goto cleanup;
@@ -655,6 +658,8 @@ dxgkio_query_adapter_info(struct dxgprocess *process, void *__user inargs)
 
 	adapter = dxgprocess_adapter_by_handle(process, args.adapter);
 	if (adapter == NULL) {
+		dev_dbg(DXGDEV, "adapter query %u: invalid adapter handle\n",
+			(unsigned int)args.type);
 		ret = -EINVAL;
 		goto cleanup;
 	}
@@ -5937,6 +5942,7 @@ dxgkio_is_feature_enabled(struct dxgprocess *process, void *__user inargs)
 	struct d3dkmt_isfeatureenabled *__user uargs = inargs;
 	int ret;
 	bool adapter_locked = false;
+	bool global_locked = false;
 
 	ret = copy_from_user(&args, inargs, sizeof(args));
 	if (ret) {
@@ -5945,25 +5951,40 @@ dxgkio_is_feature_enabled(struct dxgprocess *process, void *__user inargs)
 		goto cleanup;
 	}
 
-	adapter = dxgprocess_adapter_by_handle(process, args.adapter);
-	if (adapter == NULL) {
-		ret = -EINVAL;
-		goto cleanup;
-	}
+	/* A zero adapter handle selects the global WDDM feature namespace.
+	 * Only nonzero handles require adapter lookup and a shared adapter lock.
+	 */
+	if (args.adapter.v) {
+		adapter = dxgprocess_adapter_by_handle(process, args.adapter);
+		if (!adapter) {
+			dev_dbg(DXGDEV, "feature query %u: invalid adapter handle\n",
+				(unsigned int)args.feature_id);
+			ret = -EINVAL;
+			goto cleanup;
+		}
 
-	ret = dxgadapter_acquire_lock_shared(adapter);
-	if (ret < 0)
-		goto cleanup;
-	adapter_locked = true;
+		ret = dxgadapter_acquire_lock_shared(adapter);
+		if (ret < 0)
+			goto cleanup;
+		adapter_locked = true;
+	} else {
+		ret = dxgglobal_acquire_channel_lock();
+		if (ret < 0)
+			goto cleanup;
+		global_locked = true;
+	}
 
 	ret = dxgvmb_send_is_feature_enabled(adapter, &args);
 	if (ret)
 		goto cleanup;
 
-	ret = copy_to_user(&uargs->result, &args.result, sizeof(args.result));
+	if (copy_to_user(&uargs->result, &args.result, sizeof(args.result)))
+		ret = -EFAULT;
 
 cleanup:
 
+	if (global_locked)
+		dxgglobal_release_channel_lock();
 	if (adapter_locked)
 		dxgadapter_release_lock_shared(adapter);
 	if (adapter)
