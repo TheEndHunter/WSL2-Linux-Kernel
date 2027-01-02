@@ -106,10 +106,10 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 	pt->context = dma_fence_context_alloc(1);
 	pt->hdr.event_id = dxgglobal_new_host_event_id();
 	pt->hdr.event_type = dxghostevent_dma_fence;
-	dxgglobal_add_host_event(&pt->hdr);
 
 	dma_fence_init(&pt->base, &dxgdmafence_ops, &pt->lock,
 		       pt->context, args.fence_value);
+	dxgglobal_add_host_event(&pt->hdr);
 
 	sync_file = sync_file_create(&pt->base);
 	if (sync_file == NULL) {
@@ -120,16 +120,16 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 	dma_fence_put(&pt->base);
 
 	hmgrtable_lock(&process->handle_table, DXGLOCK_SHARED);
-	syncobj = hmgrtable_get_object(&process->handle_table,
-				       args.monitored_fence);
+	syncobj = hmgrtable_get_object_by_type(&process->handle_table,
+					      HMGRENTRY_TYPE_DXGSYNCOBJECT,
+					      args.monitored_fence);
 	if (syncobj == NULL) {
 		DXG_ERR("invalid syncobj handle %x", args.monitored_fence.v);
 		ret = -EINVAL;
 	} else {
-		if (syncobj->shared) {
-			kref_get(&syncobj->syncobj_kref);
+		kref_get(&syncobj->syncobj_kref);
+		if (syncobj->shared)
 			pt->shared_syncobj = syncobj->shared_owner;
-		}
 	}
 	hmgrtable_unlock(&process->handle_table, DXGLOCK_SHARED);
 
@@ -166,7 +166,7 @@ int dxgkio_create_sync_file(struct dxgprocess *process, void *__user inargs)
 	fd_install(fd, sync_file->file);
 
 cleanup:
-	if (syncobj && syncobj->shared)
+	if (syncobj)
 		kref_put(&syncobj->syncobj_kref, dxgsyncobject_release);
 	if (adapter)
 		dxgadapter_release_lock_shared(adapter);
@@ -226,6 +226,7 @@ int dxgkio_open_syncobj_from_syncfile(struct dxgprocess *process,
 	}
 	if (pt->shared_syncobj == NULL) {
 		DXG_ERR("Sync object is not shared");
+		ret = -EINVAL;
 		goto cleanup;
 	}
 
@@ -287,6 +288,8 @@ int dxgkio_open_syncobj_from_syncfile(struct dxgprocess *process,
 		kref_get(&syncobj->syncobj_kref);
 	}
 	hmgrtable_unlock(&process->handle_table, DXGLOCK_EXCL);
+	if (ret)
+		goto cleanup;
 
 	args.syncobj = openargs.sync_object;
 	args.fence_value = pt->fence_value;
@@ -365,7 +368,6 @@ int dxgkio_wait_sync_file(struct dxgprocess *process, void *__user inargs)
 	ret = dxgdevice_acquire_lock_shared(device);
 	if (ret < 0) {
 		DXG_ERR("dxgdevice_acquire_lock_shared failed");
-		device = NULL;
 		goto cleanup;
 	}
 	device_lock_acquired = true;
@@ -381,6 +383,7 @@ int dxgkio_wait_sync_file(struct dxgprocess *process, void *__user inargs)
 	/* Open the shared syncobj to get a local handle */
 	if (pt->shared_syncobj == NULL) {
 		DXG_ERR("Sync object is not shared");
+		ret = -EINVAL;
 		goto cleanup;
 	}
 	ret = dxgvmb_send_open_sync_object(process,
@@ -398,19 +401,19 @@ int dxgkio_wait_sync_file(struct dxgprocess *process, void *__user inargs)
 					       &syncobj_handle,
 					       &pt->fence_value,
 					       false);
-	if (ret < 0) {
-		DXG_ERR("dxgvmb_send_wait_sync_object_cpu failed");
-		goto cleanup;
-	}
-
-	/*
-	 * Destroy the local syncobject immediately. This will not unblock
-	 * GPU waiters, but will unblock CPU waiter, which includes the sync
-	 * file itself.
-	 */
-	ret = dxgvmb_send_destroy_sync_object(process, syncobj_handle);
+	if (ret < 0)
+		DXG_ERR("dxgvmb_send_wait_sync_object_gpu failed");
 
 cleanup:
+	/* The temporary host handle must be destroyed even if queuing the
+	 * GPU wait failed. Preserve the original error in that case. */
+	if (syncobj_handle.v) {
+		int destroy_ret;
+
+		destroy_ret = dxgvmb_send_destroy_sync_object(process, syncobj_handle);
+		if (!ret)
+			ret = destroy_ret;
+	}
 	if (adapter)
 		dxgadapter_release_lock_shared(adapter);
 	if (device) {
@@ -452,17 +455,6 @@ static void dxgdmafence_release(struct dma_fence *fence)
 	kfree(syncpoint);
 }
 
-static bool dxgdmafence_signaled(struct dma_fence *fence)
-{
-	struct dxgsyncpoint *syncpoint;
-
-	syncpoint = to_syncpoint(fence);
-	if (syncpoint == 0)
-		return true;
-	return __dma_fence_is_later(fence, syncpoint->fence_value,
-		fence->seqno);
-}
-
 static bool dxgdmafence_enable_signaling(struct dma_fence *fence)
 {
 	return true;
@@ -472,6 +464,5 @@ static const struct dma_fence_ops dxgdmafence_ops = {
 	.get_driver_name = dxgdmafence_get_driver_name,
 	.get_timeline_name = dxgdmafence_get_timeline_name,
 	.enable_signaling = dxgdmafence_enable_signaling,
-	.signaled = dxgdmafence_signaled,
 	.release = dxgdmafence_release,
 };
