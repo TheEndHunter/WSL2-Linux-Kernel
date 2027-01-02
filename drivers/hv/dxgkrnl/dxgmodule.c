@@ -159,7 +159,7 @@ static void dxg_signal_dma_fence(struct dxghostevent *eventhdr)
 	struct dxgsyncpoint *event = (struct dxgsyncpoint *)eventhdr;
 
 	DXG_TRACE("syncpoint: %px, fence: %lld", event, event->fence_value);
-	event->fence_value++;
+	/* Preserve the requested fence value for subsequent GPU imports. */
 	list_del(&eventhdr->host_event_list_entry);
 	dma_fence_signal(&event->base);
 }
